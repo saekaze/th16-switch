@@ -86,7 +86,7 @@ Run `touhou16.nro` from the **Homebrew Menu (hbmenu)**, **Sphaira launcher**, or
 * There can be short hitches while loading or changing scenes.
 * Docked play has not been tested.
 * Replays recorded on Windows have not been checked for compatibility.
-* The faster GPU profile uses more battery and makes the console warmer.
+
 
 When reporting a bug, please attach `th16-switch.log` and `log.txt` and say which stage or pattern it was.
 
