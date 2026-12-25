@@ -1,0 +1,20 @@
+# upstream sources are fetched at build time, never committed
+/upstream/
+# build trees and products
+/build-switch/
+/build-*/
+*.nro
+*.nro.sha256
+*.nacp
+*.elf
+# game data must never be committed
+th16.dat
+thbgm.dat
+*.ttc
+*.ttf
+th16.cfg
+scoreth16.dat
+replay/
+snapshot/
+*.log
+log.txt

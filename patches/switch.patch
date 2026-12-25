@@ -1,0 +1,1236 @@
+diff --git a/port/include/port_fpu.h b/port/include/port_fpu.h
+index b1c79d9..973d8a0 100644
+--- a/port/include/port_fpu.h
++++ b/port/include/port_fpu.h
+@@ -38,6 +38,51 @@ static inline void port_fsincos(float angle, port_x87_t *sine, port_x87_t *cosin
+ #endif
+ }
+ 
++#ifdef __SWITCH__
++// newlib's sinl and cosl are quad-precision soft float, far too slow for the
++// bullet code. So the Switch uses double sin and cos, and only when a result
++// is too close to the middle between two floats to be sure which float the
++// x87's 64-bit mantissa would round to, sinl and cosl.
++static inline int port_double_is_near_tie(double v)
++{
++    double error = fabs(v) * 0x1p-50;
++    return (float)(v - error) != (float)(v + error);
++}
++
++static inline void port_sincosmul2(float *x, float *y, float angle, float rx, float ry)
++{
++    double s = sin((double)angle);
++    double c = cos((double)angle);
++    double px = c * (double)rx;
++    double py = s * (double)ry;
++    if (port_double_is_near_tie(px) || port_double_is_near_tie(py))
++    {
++        port_x87_t sl, cl;
++        port_fsincos(angle, &sl, &cl);
++        *x = (float)(cl * (port_x87_t)rx);
++        *y = (float)(sl * (port_x87_t)ry);
++        return;
++    }
++    *x = (float)px;
++    *y = (float)py;
++}
++
++static inline void port_sincos(float angle, float *sine, float *cosine)
++{
++    double s = sin((double)angle);
++    double c = cos((double)angle);
++    if (port_double_is_near_tie(s) || port_double_is_near_tie(c))
++    {
++        port_x87_t sl, cl;
++        port_fsincos(angle, &sl, &cl);
++        *cosine = (float)cl;
++        *sine = (float)sl;
++        return;
++    }
++    *cosine = (float)c;
++    *sine = (float)s;
++}
++#else
+ // ZUN_ASM_SINCOSMUL_XY, ZUN_ASM_SINCOSMUL and ZUN_ASM_SINCOSMUL_PTRS:
+ // fld angle; fsincos; fmul rx; fstp [x]; fmul ry; fstp [y].
+ static inline void port_sincosmul2(float *x, float *y, float angle, float rx, float ry)
+@@ -58,6 +103,7 @@ static inline void port_sincos(float angle, float *sine, float *cosine)
+     *cosine = (float)c;
+     *sine = (float)s;
+ }
++#endif
+ 
+ // ZUN_ASM_SNAP_QUAD_TO_PIXEL_CENTERS, per coordinate:
+ // fld x; frndint; fsub half: round to nearest (even) in the default
+diff --git a/port/include/port_prelude.h b/port/include/port_prelude.h
+index 1b9dbb3..b0237a3 100644
+--- a/port/include/port_prelude.h
++++ b/port/include/port_prelude.h
+@@ -33,6 +33,7 @@
+ // called by our own code).
+ #define __cdecl
+ #define __stdcall
++#undef __fastcall // newlib's sys/cdefs.h defines it (Switch)
+ #define __fastcall
+ #define __thiscall
+ #define __vectorcall
+diff --git a/port/src/d3d9_gl.cpp b/port/src/d3d9_gl.cpp
+index 416e7a5..cffef3b 100644
+--- a/port/src/d3d9_gl.cpp
++++ b/port/src/d3d9_gl.cpp
+@@ -52,6 +52,9 @@
+ #include "d3d9_gl_funcs.h"
+ #include "d3d9_gl_internal.h"
+ #include "port_stub.h"
++#ifdef __SWITCH__
++#include "frame_pacing.h"
++#endif
+ 
+ namespace gl
+ {
+@@ -132,6 +135,10 @@ bool on_gl_thread()
+ std::mutex g_dead_mutex;
+ std::vector<GLuint> g_dead_textures;
+ std::vector<GLuint> g_dead_framebuffers;
++#ifdef __SWITCH__
++// Rendering and Present run on the device thread.
++uint64_t g_profile_draws = 0, g_profile_simple_draws = 0;
++#endif
+ 
+ } // namespace
+ 
+@@ -415,8 +422,9 @@ struct PortTexture final : public IDirect3DTexture9
+     std::recursive_mutex mutex;
+     // Level 0 in `format`. Render targets only use it during a lock.
+     std::vector<uint8_t> pixels;
+-    // The part of pixels newer than the GL texture.
+-    bool dirty = false;
++    // Workers update pixels under mutex; the render thread's fast-path
++    // check is outside that mutex, so it must be atomic.
++    std::atomic<bool> dirty{false};
+     RECT dirty_rect = {0, 0, 0, 0};
+     bool locked = false;
+     DWORD lock_flags = 0;
+@@ -537,7 +545,10 @@ struct PortTexture final : public IDirect3DTexture9
+     // Marks rect of pixels as newer than the GL texture.
+     void mark_dirty(const RECT &rect)
+     {
+-        rect_union(dirty_rect, dirty, rect);
++        // Caller holds mutex; publish the updated rectangle to sync_gl.
++        bool was_dirty = dirty.load(std::memory_order_relaxed);
++        rect_union(dirty_rect, was_dirty, rect);
++        dirty.store(was_dirty, std::memory_order_release);
+     }
+     void release_gl();
+ };
+@@ -763,7 +774,18 @@ void main()
+     g_tex = texture(u_texture, v_tex);
+     vec4 current = v_diffuse;
+     vec4 result = current;
+-    if (u_ops.x != 1)
++    // Most sprite and bullet draws multiply texture and diffuse color. All
++    // selectors here are uniforms: preserve the general D3D path for other
++    // operations, but avoid its many argument/operation branches per pixel.
++    bool simple_color = (u_color_args.x == 2 && u_color_args.y == 0) ||
++                        (u_color_args.x == 0 && u_color_args.y == 2);
++    bool simple_alpha = (u_alpha_args.x == 2 && u_alpha_args.y == 0) ||
++                        (u_alpha_args.x == 0 && u_alpha_args.y == 2);
++    if (u_ops.x == 4 && u_ops.y == 4 && simple_color && simple_alpha)
++    {
++        result = clamp(g_tex * current, 0.0, 1.0);
++    }
++    else if (u_ops.x != 1)
+     {
+         vec4 c = op(u_ops.x, arg(u_color_args.x, current), arg(u_color_args.y, current),
+                     arg(u_color_args.z, current), current);
+@@ -1377,6 +1399,10 @@ struct PortDevice final : public IDirect3DDevice9
+         {
+             return D3DERR_INVALIDCALL;
+         }
++        if (render_states[State] == Value)
++        {
++            return D3D_OK;
++        }
+         render_states[State] = Value;
+         switch (State)
+         {
+@@ -1491,6 +1517,10 @@ struct PortDevice final : public IDirect3DDevice9
+         {
+             return D3DERR_INVALIDCALL;
+         }
++        if (sampler_states[Sampler][Type] == Value)
++        {
++            return D3D_OK;
++        }
+         sampler_states[Sampler][Type] = Value;
+         if (Sampler == 0)
+         {
+@@ -2151,12 +2181,15 @@ void PortDevice::apply_present_params()
+         return;
+     }
+     // Exclusive full screen becomes a borderless full-screen window.
++    // (The Switch window is full screen for good: win32_user.cpp.)
++#ifndef __SWITCH__
+     Uint32 flags = SDL_GetWindowFlags(window);
+     bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+     if (!params.Windowed != fullscreen)
+     {
+         SDL_SetWindowFullscreen(window, params.Windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+     }
++#endif
+     // The game counts on Present waiting for a 60 Hz vertical blank. Vsync
+     // stays on against tearing; it paces the game by itself only on a
+     // 60 Hz display, elsewhere Present also waits on a 60 Hz timer
+@@ -2169,10 +2202,22 @@ void PortDevice::apply_present_params()
+     vsync = want_vsync && env_flag("TH16_GL_VSYNC", true);
+     if (SDL_GL_SetSwapInterval(vsync ? 1 : 0) != 0)
+     {
++#ifdef __SWITCH__
++        gl_log("swap interval request failed: %s", SDL_GetError());
++#endif
+         vsync = false;
+     }
+     pace_allowed = want_vsync && env_flag("TH16_GL_PACE", true);
+     pace = pace_allowed && !(vsync && display_60);
++#ifdef __SWITCH__
++    // A single primary pacing source: the display/compositor. The previous
++    // independent software timer could compete with the display and add a
++    // missed refresh. If the driver is not throttling at all, pace_frame
++    // detects excessive sustained speed and enables the timer as a fallback.
++    pace = pace_allowed && !vsync;
++    gl_log("presentation: swap interval %d; software timer %s", vsync ? 1 : 0,
++           pace ? "fallback active" : "standby");
++#endif
+     next_frame_time = 0.0;
+     vsync_check_frames = 0;
+ }
+@@ -2629,6 +2674,15 @@ HRESULT PortDevice::draw(D3DPRIMITIVETYPE type, UINT count, const void *data, UI
+         }
+     }
+     apply_state(pretransformed);
++#ifdef __SWITCH__
++    ++g_profile_draws;
++    const bool simple_color = (cache.color_args[0] == 2 && cache.color_args[1] == 0) ||
++                              (cache.color_args[0] == 0 && cache.color_args[1] == 2);
++    const bool simple_alpha = (cache.alpha_args[0] == 2 && cache.alpha_args[1] == 0) ||
++                              (cache.alpha_args[0] == 0 && cache.alpha_args[1] == 2);
++    if (cache.ops[0] == 4 && cache.ops[1] == 4 && simple_color && simple_alpha)
++        ++g_profile_simple_draws;
++#endif
+ 
+     size_t bytes = vertices * stride;
+     if (bytes > vertex_buffer_size)
+@@ -2815,6 +2869,20 @@ void PortDevice::pace_frame()
+         {
+             vsync_check_start = now;
+         }
++#ifdef __SWITCH__
++        // There are 29 intervals between 30 measurements. Detect sustained
++        // rates above 62 Hz, allowing some display jitter but preventing an
++        // unthrottled driver from permanently speeding up gameplay.
++        if (++vsync_check_frames == 30)
++        {
++            if (now - vsync_check_start < 29.0 / 62.0)
++            {
++                gl_log("vsync is not pacing at 60 Hz; enabling timer fallback");
++                pace = true;
++            }
++            vsync_check_frames = 0;
++        }
++#else
+         if (++vsync_check_frames == 60)
+         {
+             // 60 swaps in under half a second: vsync is not pacing.
+@@ -2825,6 +2893,7 @@ void PortDevice::pace_frame()
+             }
+             vsync_check_frames = 0;
+         }
++#endif
+     }
+     if (!pace)
+     {
+@@ -2832,11 +2901,17 @@ void PortDevice::pace_frame()
+     }
+     const double period = 1.0 / 60.0;
+     double now = now_seconds();
++#ifdef __SWITCH__
++    // Preserve the test 6 limiter fix if timer fallback is needed: do not
++    // add another full sleep to an already late frame or build a backlog.
++    next_frame_time = port_next_frame_deadline(next_frame_time, now);
++#else
+     if (next_frame_time == 0.0 || now - next_frame_time > 4 * period)
+     {
+         next_frame_time = now;
+     }
+     next_frame_time += period;
++#endif
+     double wait = next_frame_time - now;
+     if (wait > 0.002)
+     {
+@@ -2874,6 +2949,17 @@ void PortDevice::dump_frame()
+ HRESULT PortDevice::Present(const RECT *pSourceRect, const RECT *pDestRect, HWND hDestWindowOverride,
+                             const void *pDirtyRegion)
+ {
++#ifdef __SWITCH__
++    const Uint64 present_begin = SDL_GetPerformanceCounter();
++    Uint64 swap_start = present_begin, swap_end = present_begin;
++    Uint64 clear_start = present_begin, clear_end = present_begin;
++    Uint64 blit_start = present_begin, blit_end = present_begin;
++    static Uint64 sample_start = 0, total_blit = 0, max_blit = 0;
++    static Uint64 total_swap = 0, max_swap = 0, total_pace = 0, max_pace = 0;
++    static Uint64 clear_total = 0, clear_max = 0, blit_total = 0, blit_max = 0;
++    static unsigned sample_frames = 0;
++    static int last_dw = 0, last_dh = 0;
++#endif
+     delete_dead_objects();
+     frame_count++;
+     if (!dump_dir.empty() && dump_every != 0 && frame_count >= dump_from && frame_count % dump_every == 0)
+@@ -2897,7 +2983,13 @@ HRESULT PortDevice::Present(const RECT *pSourceRect, const RECT *pDestRect, HWND
+         gl::ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         gl::Viewport(0, 0, dw, dh);
+         gl::ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++#ifdef __SWITCH__
++        clear_start = SDL_GetPerformanceCounter();
++#endif
+         gl::Clear(GL_COLOR_BUFFER_BIT);
++#ifdef __SWITCH__
++        clear_end = SDL_GetPerformanceCounter();
++#endif
+         // Scale to fit, keeping the aspect ratio; flip, since the back
+         // buffer's first row is the top.
+         int out_w = dw, out_h = dh;
+@@ -2912,11 +3004,60 @@ HRESULT PortDevice::Present(const RECT *pSourceRect, const RECT *pDestRect, HWND
+         int x0 = (dw - out_w) / 2;
+         int y0 = (dh - out_h) / 2;
+         GLenum filter = (uint32_t)out_w == bw && (uint32_t)out_h == bh ? GL_NEAREST : GL_LINEAR;
++#ifdef __SWITCH__
++        blit_start = SDL_GetPerformanceCounter();
++#endif
+         gl::BlitFramebuffer(0, 0, bw, bh, x0, y0 + out_h, x0 + out_w, y0, GL_COLOR_BUFFER_BIT, filter);
++#ifdef __SWITCH__
++        blit_end = SDL_GetPerformanceCounter();
++#endif
++#ifdef __SWITCH__
++        last_dw = dw; last_dh = dh;
++        swap_start = SDL_GetPerformanceCounter();
++#endif
+         SDL_GL_SwapWindow(window);
++#ifdef __SWITCH__
++        swap_end = SDL_GetPerformanceCounter();
++#endif
+     }
+     dirty = DIRTY_ALL;
+     pace_frame();
++#ifdef __SWITCH__
++    const Uint64 present_end = SDL_GetPerformanceCounter();
++    if (!sample_start) sample_start = present_begin;
++    const Uint64 before_swap = swap_start - present_begin;
++    const Uint64 clear_time = clear_end - clear_start;
++    const Uint64 blit_time = blit_end - blit_start;
++    const Uint64 swap_time = swap_end - swap_start;
++    const Uint64 pace_time = present_end - swap_end;
++    total_blit += before_swap; if (before_swap > max_blit) max_blit = before_swap;
++    clear_total += clear_time; if (clear_time > clear_max) clear_max = clear_time;
++    blit_total += blit_time; if (blit_time > blit_max) blit_max = blit_time;
++    total_swap += swap_time; if (swap_time > max_swap) max_swap = swap_time;
++    total_pace += pace_time; if (pace_time > max_pace) max_pace = pace_time;
++    if (++sample_frames == 300)
++    {
++        const double frequency = (double)SDL_GetPerformanceFrequency();
++        const double ms = 1000.0 / frequency;
++        const double seconds = (present_end - sample_start) / frequency;
++        gl_log("perf: %.1f fps; pre-swap %.2f/%.2f ms avg/max; swap %.2f/%.2f ms; pace %.2f/%.2f ms; back buffer %ux%u output %dx%d",
++               seconds > 0 ? sample_frames / seconds : 0.0,
++               total_blit * ms / sample_frames, max_blit * ms,
++               total_swap * ms / sample_frames, max_swap * ms,
++               total_pace * ms / sample_frames, max_pace * ms,
++               back_buffer->width, back_buffer->height, last_dw, last_dh);
++        gl_log("present detail: clear %.2f/%.2f ms, blit %.2f/%.2f ms avg/max",
++               clear_total * ms / sample_frames, clear_max * ms,
++               blit_total * ms / sample_frames, blit_max * ms);
++        gl_log("draws: %llu total, %llu common texture-modulate", (unsigned long long)g_profile_draws,
++               (unsigned long long)g_profile_simple_draws);
++        g_profile_draws = g_profile_simple_draws = 0;
++        clear_total = clear_max = blit_total = blit_max = 0;
++        sample_start = present_end;
++        total_blit = max_blit = total_swap = max_swap = total_pace = max_pace = 0;
++        sample_frames = 0;
++    }
++#endif
+     if (exit_after != 0 && frame_count >= exit_after)
+     {
+         gl_log("TH16_GL_EXIT_AFTER: exiting after %u frames", frame_count);
+diff --git a/port/src/dsound_sdl.cpp b/port/src/dsound_sdl.cpp
+index ec7ea66..44570ee 100644
+--- a/port/src/dsound_sdl.cpp
++++ b/port/src/dsound_sdl.cpp
+@@ -952,7 +952,13 @@ HRESULT acquire_device()
+     want.freq = PORT_DSOUND_RATE;
+     want.format = AUDIO_S16SYS;
+     want.channels = 2;
++#ifdef __SWITCH__
++    // Give the Switch audio renderer more headroom against scheduling stalls.
++    // This trades a little latency for fewer dropouts.
++    want.samples = 1024;
++#else
+     want.samples = 512;
++#endif
+     want.callback = audio_callback;
+     // No allowed changes: SDL converts to whatever the hardware takes.
+     m.device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+diff --git a/port/src/gdi_text.cpp b/port/src/gdi_text.cpp
+index c1c2d88..5b324f4 100644
+--- a/port/src/gdi_text.cpp
++++ b/port/src/gdi_text.cpp
+@@ -36,7 +36,9 @@
+ #include FT_FREETYPE_H
+ #include FT_SYNTHESIS_H
+ #include FT_TRUETYPE_TABLES_H
++#ifndef __SWITCH__
+ #include <fontconfig/fontconfig.h>
++#endif
+ 
+ #include <windows.h>
+ 
+@@ -45,6 +47,17 @@
+ #ifdef TH16_THCRAP
+ #include "thcrap/thcrap.h"
+ #endif
++#ifdef __SWITCH__
++#include "switch_platform.h"
++// fontconfig's weights, which the code below compares; there is no
++// fontconfig on the Switch.
++#define FC_WEIGHT_REGULAR 80
++#define FC_WEIGHT_DEMIBOLD 180
++static int FcWeightFromOpenType(int weight)
++{
++    return weight >= 600 ? FC_WEIGHT_DEMIBOLD : FC_WEIGHT_REGULAR;
++}
++#endif
+ 
+ namespace
+ {
+@@ -99,6 +112,10 @@ struct LoadedFace
+     FT_Face face = NULL;
+     std::string family;
+     int weight = FC_WEIGHT_REGULAR;
++#ifdef __SWITCH__
++    // A proportional font standing in for a monospaced one (draw_glyph).
++    bool condense = false;
++#endif
+ };
+ 
+ struct GdiFont : GdiObject
+@@ -213,10 +230,12 @@ bool init_freetype()
+         port_log("FreeType failed to start; no text");
+         return false;
+     }
++#ifndef __SWITCH__
+     if (!g_fontconfig_ready)
+     {
+         g_fontconfig_ready = FcInit();
+     }
++#endif
+     return true;
+ }
+ 
+@@ -241,6 +260,7 @@ LoadedFace *load_face(const std::string &file, int index, const std::string &fam
+     return loaded;
+ }
+ 
++#ifndef __SWITCH__
+ // Matches a fontconfig pattern; with `exact_family`, only a font of that
+ // family counts. The font must have Japanese kana and kanji unless
+ // `any_script` (thcrap's Latin fonts).
+@@ -296,9 +316,13 @@ LoadedFace *match_font(const std::string &pattern_text, int weight, bool exact_f
+     FcPatternDestroy(pattern);
+     return face;
+ }
++#endif
+ 
+ // Whether the system has this face itself (a registered thcrap font counts:
+ // port_gdi_add_font_file). Japanese faces only, unless `any_script`.
++#ifdef __SWITCH__
++LoadedFace *find_real_face(const std::string &name_utf8, int weight, bool any_script = false);
++#else
+ LoadedFace *find_real_face(const std::string &name_utf8, int weight, bool any_script = false)
+ {
+     if (!init_freetype() || !g_fontconfig_ready || name_utf8.empty())
+@@ -307,6 +331,7 @@ LoadedFace *find_real_face(const std::string &name_utf8, int weight, bool any_sc
+     }
+     return match_font(name_utf8, weight, true, any_script);
+ }
++#endif
+ 
+ bool contains(const std::string &text, const char *part)
+ {
+@@ -358,6 +383,94 @@ std::string face_name_utf8(const char *name)
+     return port_sjis_to_utf8(name, (int)length);
+ }
+ 
++#ifdef __SWITCH__
++// The faces on the Switch are the user's own copies of the Windows fonts
++// beside th16.dat (msgothic.ttc: MS Gothic, msmincho.ttc: MS Mincho,
++// meiryo.ttc: Meiryo). Without them, the console's Japanese system font,
++// laid out with MS Gothic's metrics.
++LoadedFace *data_face(const char *file, const char *family)
++{
++    std::string path = port_host_path((std::string("C:\\th16\\") + file).c_str());
++    if (path.empty())
++    {
++        return NULL;
++    }
++    LoadedFace *face = load_face(path, 0, family, FC_WEIGHT_REGULAR);
++    if (face == NULL)
++    {
++        port_log("cannot load %s", path.c_str());
++    }
++    return face;
++}
++
++LoadedFace *system_face()
++{
++    static LoadedFace *face;
++    static bool tried;
++    if (!tried)
++    {
++        tried = true;
++        const void *data;
++        size_t size;
++        FT_Face ft;
++        if (switch_shared_font(&data, &size) &&
++            FT_New_Memory_Face(g_freetype, (const FT_Byte *)data, (FT_Long)size, 0, &ft) == 0)
++        {
++            face = new LoadedFace();
++            face->face = ft;
++            face->family = "the Switch system font";
++            face->condense = true;
++        }
++        else
++        {
++            port_log("cannot load the Switch system font");
++        }
++    }
++    return face;
++}
++
++LoadedFace *find_real_face(const std::string &name_utf8, int weight, bool any_script)
++{
++    if (!init_freetype())
++    {
++        return NULL;
++    }
++    // The names the game asks for, in Japanese or English.
++    static const struct
++    {
++        const char *japanese, *english, *file;
++    } fonts[] = {{"ＭＳ ゴシック", "MS Gothic", "msgothic.ttc"},
++                 {"ＭＳ 明朝", "MS Mincho", "msmincho.ttc"},
++                 {"メイリオ", "Meiryo", "meiryo.ttc"}};
++    for (const auto &font : fonts)
++    {
++        if (name_utf8 == font.japanese || strcasecmp(name_utf8.c_str(), font.english) == 0)
++        {
++            return data_face(font.file, font.english);
++        }
++    }
++    return NULL;
++}
++
++LoadedFace *override_face(bool mincho, int weight)
++{
++    return NULL;
++}
++
++LoadedFace *substitute_face(bool mincho, int weight)
++{
++    LoadedFace *face = mincho ? data_face("msmincho.ttc", "MS Mincho") : NULL;
++    if (face == NULL)
++    {
++        face = data_face("msgothic.ttc", "MS Gothic");
++    }
++    if (face == NULL)
++    {
++        face = system_face();
++    }
++    return face;
++}
++#else
+ // TH16_FONT_GOTHIC or TH16_FONT_MINCHO (a file or a fontconfig pattern),
+ // if set and found.
+ LoadedFace *override_face(bool mincho, int weight)
+@@ -402,6 +515,7 @@ LoadedFace *substitute_face(bool mincho, int weight)
+     }
+     return face;
+ }
++#endif
+ 
+ void setup_font(GdiFont *font)
+ {
+@@ -757,6 +871,22 @@ void draw_glyph(GdiDC *dc, GdiFont *font, uint32_t c, int cell_x, int cell_width
+         return;
+     }
+     FT_Face face = loaded->face;
++#ifdef __SWITCH__
++    // The system font is proportional: squeeze a glyph wider than its cell
++    // (half an em for Latin letters, as in MS Gothic) into it.
++    int natural = (int)(face->glyph->advance.x >> 6);
++    if (loaded->condense && !font->proportional && natural > cell_width && cell_width > 0)
++    {
++        FT_Matrix squeeze = {(FT_Fixed)(0x10000LL * cell_width / natural), 0, 0, 0x10000};
++        FT_Set_Transform(face, &squeeze, NULL);
++        bool reloaded = load_glyph(font, loaded, c);
++        FT_Set_Transform(face, NULL, NULL);
++        if (!reloaded)
++        {
++            return;
++        }
++    }
++#endif
+     bool mono = font->logfont.lfQuality == NONANTIALIASED_QUALITY;
+     if (face->glyph->format != FT_GLYPH_FORMAT_BITMAP &&
+         FT_Render_Glyph(face->glyph, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL) != 0)
+@@ -1200,12 +1330,16 @@ void port_gdi_set_utf8(bool on)
+ 
+ bool port_gdi_add_font_file(const char *path)
+ {
++#ifdef __SWITCH__
++    return false; // thcrap's, which the Switch build does without
++#else
+     std::lock_guard<std::recursive_mutex> guard(g_lock);
+     if (!init_freetype() || !g_fontconfig_ready)
+     {
+         return false;
+     }
+     return FcConfigAppFontAddFile(FcConfigGetCurrent(), (const FcChar8 *)path) == FcTrue;
++#endif
+ }
+ 
+ BOOL GetTextMetricsA(HDC hdc, LPTEXTMETRICA lptm)
+diff --git a/port/src/input_sdl.cpp b/port/src/input_sdl.cpp
+index f39e3e2..faa77c6 100644
+--- a/port/src/input_sdl.cpp
++++ b/port/src/input_sdl.cpp
+@@ -7,6 +7,8 @@
+ // Windows.
+ #include <string.h>
+ 
++#include <initializer_list>
++
+ #include <SDL.h>
+ 
+ #include <dinput.h>
+@@ -15,6 +17,11 @@
+ #include "port_input.h"
+ #include "port_platform.h"
+ 
++#ifdef __SWITCH__
++// The pad button of each game action (src/Supervisor.cpp; indices PadButton).
++extern short g_pad_mapping[10];
++#endif
++
+ namespace
+ {
+ 
+@@ -258,6 +265,48 @@ DWORD pov_from_directions(bool up, bool right, bool down, bool left)
+     return 0xffffffffu;
+ }
+ 
++#ifdef __SWITCH__
++// Whether Key Config gives pad button `button` to one of these actions
++// (indices PadButton: shot 0, bomb 1, focus 2, pause 3, season release 9).
++bool pad_button_used(int button, std::initializer_list<int> actions)
++{
++    for (int action : actions)
++    {
++        if (g_pad_mapping[action] == button)
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++// What the pad does beyond Key Config's actions, as keys: R/ZR also skips
++// (Left Ctrl; it is season release too by default, like C on a keyboard),
++// + is Esc, and X, Y and - are Enter, R (restart) and P (snapshot) while
++// Key Config gives the button to nothing else.
++struct PadKeys
++{
++    bool skip, pause, enter, restart, snapshot;
++};
++
++PadKeys pad_keys()
++{
++    PadKeys keys = {};
++    PortPadState state;
++    if (!port_input_read_pad(&state) || g_controller == NULL)
++    {
++        return keys;
++    }
++    // Season release may share R/ZR with skipping, as it shares C.
++    keys.skip = state.buttons[3] && !pad_button_used(3, {0, 1, 2, 3});
++    keys.pause = state.buttons[4] && !pad_button_used(4, {0, 1, 2});
++    keys.enter = state.buttons[5] && !pad_button_used(5, {0, 1, 2, 3, 9});
++    keys.restart = state.buttons[6] && !pad_button_used(6, {0, 1, 2, 3, 9});
++    keys.snapshot = state.buttons[7] && !pad_button_used(7, {0, 1, 2, 3, 9});
++    return keys;
++}
++#endif
++
+ void fold_dpad_into_axes(PortPadState *state, bool up, bool right, bool down, bool left)
+ {
+     if (left && !right)
+@@ -319,6 +368,14 @@ void port_input_get_dik_state(BYTE *keys)
+             keys[g_dik_of[i]] = 0x80;
+         }
+     }
++#ifdef __SWITCH__
++    PadKeys pad = pad_keys();
++    keys[DIK_LCONTROL] |= pad.skip ? 0x80 : 0;
++    keys[DIK_ESCAPE] |= pad.pause ? 0x80 : 0;
++    keys[DIK_RETURN] |= pad.enter ? 0x80 : 0;
++    keys[DIK_R] |= pad.restart ? 0x80 : 0;
++    keys[DIK_P] |= pad.snapshot ? 0x80 : 0;
++#endif
+ }
+ 
+ int port_input_vk_from_sdl(int scancode, int keycode)
+@@ -365,6 +422,15 @@ void port_input_get_vk_state(BYTE *keys)
+             keys[VK_MENU] = 0x80;
+         }
+     }
++#ifdef __SWITCH__
++    PadKeys pad = pad_keys();
++    keys[VK_CONTROL] |= pad.skip ? 0x80 : 0;
++    keys[VK_LCONTROL_] |= pad.skip ? 0x80 : 0;
++    keys[VK_ESCAPE] |= pad.pause ? 0x80 : 0;
++    keys[VK_RETURN] |= pad.enter ? 0x80 : 0;
++    keys['R'] |= pad.restart ? 0x80 : 0;
++    keys['P'] |= pad.snapshot ? 0x80 : 0;
++#endif
+ }
+ 
+ bool port_input_read_pad(PortPadState *state)
+@@ -382,6 +448,25 @@ bool port_input_read_pad(PortPadState *state)
+     }
+     if (g_controller != NULL)
+     {
++#ifdef __SWITCH__
++        // The Switch's buttons by position (Key Config shows these numbers):
++        // 0 B (bottom), 1 A (right), 2 L/ZL, 3 R/ZR, 4 +, 5 X (top),
++        // 6 Y (left), 7 -. SDL's A, B, X, Y are bottom, right, left, top.
++        static const SDL_GameControllerButton buttons[8] = {
++            SDL_CONTROLLER_BUTTON_A,    SDL_CONTROLLER_BUTTON_B,
++            SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
++            SDL_CONTROLLER_BUTTON_START, SDL_CONTROLLER_BUTTON_Y,
++            SDL_CONTROLLER_BUTTON_X,     SDL_CONTROLLER_BUTTON_BACK,
++        };
++        for (int i = 0; i < 8; i++)
++        {
++            state->buttons[i] = SDL_GameControllerGetButton(g_controller, buttons[i]);
++        }
++        // ZL and ZR are SDL's triggers.
++        state->buttons[2] |= SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16384;
++        state->buttons[3] |= SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16384;
++        state->button_count = 8;
++#else
+         static const SDL_GameControllerButton buttons[10] = {
+             SDL_CONTROLLER_BUTTON_A,         SDL_CONTROLLER_BUTTON_B,         SDL_CONTROLLER_BUTTON_X,
+             SDL_CONTROLLER_BUTTON_Y,         SDL_CONTROLLER_BUTTON_LEFTSHOULDER,
+@@ -393,6 +478,7 @@ bool port_input_read_pad(PortPadState *state)
+             state->buttons[i] = SDL_GameControllerGetButton(g_controller, buttons[i]);
+         }
+         state->button_count = 10;
++#endif
+         state->axes[0] = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTX);
+         state->axes[1] = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTY);
+         // XInput pads through DirectInput: both triggers on one axis.
+diff --git a/port/src/port_platform.h b/port/src/port_platform.h
+index d082d82..5347fbb 100644
+--- a/port/src/port_platform.h
++++ b/port/src/port_platform.h
+@@ -106,6 +106,18 @@ void port_gdi_set_utf8(bool on);
+ bool port_gdi_add_font_file(const char *path);
+ }
+ 
++#ifdef __SWITCH__
++// ---------------------------------------------------------------------------
++// The Switch build (src/switch_main.cpp)
++
++// Waits (up to 10 s) for the game's threads and joins them; false if one is
++// still running (win32_thread.cpp).
++bool port_join_threads(void);
++// The text of the MessageBoxA calls so far (UTF-8), which the Switch build
++// shows after the game has closed (win32_user.cpp).
++const std::string &port_message_box_text(void);
++#endif
++
+ // ---------------------------------------------------------------------------
+ // Logging
+ 
+diff --git a/port/src/win32_thread.cpp b/port/src/win32_thread.cpp
+index 45b4f13..5bb859f 100644
+--- a/port/src/win32_thread.cpp
++++ b/port/src/win32_thread.cpp
+@@ -1,12 +1,15 @@
+ // kernel32: threads, synchronisation, thread message queues and time.
+ //
+-// Threads run on std::thread. Thread, event and mutex handles are waitable
++// Threads run on std::thread (pthreads on the Switch). Thread, event and mutex handles are waitable
+ // (port_wait): every waitable state changes under g_port_kernel_lock and
+ // wakes g_port_kernel_cond, which waiters sleep on. Each thread the game
+ // starts, and the main thread, has a message queue for PostThreadMessageA
+ // (the BGM thread quits on a posted WM_QUIT, waking from
+ // MsgWaitForMultipleObjects).
+ #include <errno.h>
++#ifdef __SWITCH__
++#include <pthread.h>
++#endif
+ #include <string.h>
+ #include <sys/file.h>
+ #include <sys/time.h>
+@@ -146,6 +149,76 @@ void run_thread(std::shared_ptr<PortThread> thread, std::function<DWORD()> body,
+     }
+ }
+ 
++#ifdef __SWITCH__
++// libnx cannot detach threads (std::thread::detach throws), and its
++// std::thread stacks are 128 KiB. So the game's threads get a 2 MiB stack
++// here (Windows gives 1 MiB) and are joined once finished: when the next one
++// starts, and before the program exits (port_join_threads).
++struct NativeThread
++{
++    pthread_t handle;
++    std::shared_ptr<PortThread> state;
++};
++
++std::vector<NativeThread> g_native_threads; // Under g_port_kernel_lock.
++
++void join_finished_threads()
++{
++    std::vector<pthread_t> finished;
++    {
++        std::lock_guard<std::mutex> guard(g_port_kernel_lock);
++        for (auto it = g_native_threads.begin(); it != g_native_threads.end();)
++        {
++            if (it->state->finished)
++            {
++                finished.push_back(it->handle);
++                it = g_native_threads.erase(it);
++            }
++            else
++            {
++                ++it;
++            }
++        }
++    }
++    for (pthread_t handle : finished)
++    {
++        pthread_join(handle, NULL);
++    }
++}
++
++void *thread_entry(void *arg)
++{
++    std::function<void()> *run = (std::function<void()> *)arg;
++    (*run)();
++    delete run;
++    return NULL;
++}
++
++bool start_native_thread(const std::shared_ptr<PortThread> &state, std::function<void()> run)
++{
++    join_finished_threads();
++    pthread_attr_t attr;
++    if (pthread_attr_init(&attr) != 0)
++    {
++        return false;
++    }
++    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
++    std::function<void()> *arg = new std::function<void()>(std::move(run));
++    pthread_t handle;
++    int error = pthread_create(&handle, &attr, thread_entry, arg);
++    pthread_attr_destroy(&attr);
++    if (error != 0)
++    {
++        port_log("pthread_create failed: %s", strerror(error));
++        delete arg;
++        return false;
++    }
++    std::lock_guard<std::mutex> guard(g_port_kernel_lock);
++    g_native_threads.push_back({handle, state});
++    return true;
++}
++#endif
++
+ HANDLE start_thread(std::function<DWORD()> body, LPDWORD thread_id, bool self_closing)
+ {
+     std::shared_ptr<PortThread> thread = std::make_shared<PortThread>();
+@@ -158,9 +231,20 @@ HANDLE start_thread(std::function<DWORD()> body, LPDWORD thread_id, bool self_cl
+     {
+         *thread_id = thread->id;
+     }
++    HANDLE close_handle = self_closing ? handle : (HANDLE)NULL;
++#ifdef __SWITCH__
++    if (!start_native_thread(thread, [thread, body = std::move(body), close_handle]() {
++            run_thread(thread, body, close_handle);
++        }))
++    {
++        port_handle_close(handle);
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return NULL;
++    }
++#else
+     try
+     {
+-        std::thread(run_thread, thread, std::move(body), self_closing ? handle : (HANDLE)NULL).detach();
++        std::thread(run_thread, thread, std::move(body), close_handle).detach();
+     }
+     catch (...)
+     {
+@@ -168,6 +252,7 @@ HANDLE start_thread(std::function<DWORD()> body, LPDWORD thread_id, bool self_cl
+         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+         return NULL;
+     }
++#endif
+     return handle;
+ }
+ 
+@@ -189,6 +274,32 @@ uint64_t now_ms()
+ 
+ } // namespace
+ 
++#ifdef __SWITCH__
++bool port_join_threads(void)
++{
++    {
++        std::unique_lock<std::mutex> lock(g_port_kernel_lock);
++        bool finished = g_port_kernel_cond.wait_for(lock, std::chrono::seconds(10), [] {
++            for (const NativeThread &thread : g_native_threads)
++            {
++                if (!thread.state->finished)
++                {
++                    return false;
++                }
++            }
++            return true;
++        });
++        if (!finished)
++        {
++            port_log("a thread is still running");
++        }
++    }
++    join_finished_threads();
++    std::lock_guard<std::mutex> guard(g_port_kernel_lock);
++    return g_native_threads.empty();
++}
++#endif
++
+ DWORD port_current_thread_id(void)
+ {
+     if (t_thread_id == 0)
+diff --git a/port/src/win32_user.cpp b/port/src/win32_user.cpp
+index 27c3076..40a8d47 100644
+--- a/port/src/win32_user.cpp
++++ b/port/src/win32_user.cpp
+@@ -145,6 +145,10 @@ void apply_window_mode(PortWindow *window)
+     {
+         return;
+     }
++#ifdef __SWITCH__
++    // Full screen for good (create_sdl_window).
++    return;
++#endif
+     if (window->style & WS_POPUP)
+     {
+         port_log("window: full screen");
+@@ -352,6 +356,15 @@ SDL_Window *create_sdl_window(const char *title, int x, int y, int width, int he
+         return NULL;
+     }
+     Uint32 renderer_flags = port_gl_window_flags();
++#ifdef __SWITCH__
++    // The Switch has one native window which fills the screen even without
++    // SDL's desktop-fullscreen flag. Request a 720p EGL surface: the system
++    // scales it to the display, avoiding a costly 1080p clear and blit.
++    // This is independent of the game's 640x480 internal back buffer.
++    full_screen = false;
++    width = 1280;
++    height = 720;
++#endif
+     Uint32 flags = SDL_WINDOW_SHOWN | (full_screen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+     if (x == CW_USEDEFAULT || !position_on_screen(x, y, width, height))
+     {
+@@ -380,6 +393,15 @@ SDL_Window *create_sdl_window(const char *title, int x, int y, int width, int he
+ 
+ } // namespace
+ 
++#ifdef __SWITCH__
++static std::string g_message_box_text;
++
++const std::string &port_message_box_text(void)
++{
++    return g_message_box_text;
++}
++#endif
++
+ // Defaults for builds without the OpenGL renderer (see port_platform.h);
+ // its definitions replace these at link time.
+ __attribute__((weak)) uint32_t port_gl_window_flags()
+@@ -910,6 +932,10 @@ int MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType)
+         }
+     }
+     port_log("message box \"%s\":\n%s", caption.c_str(), clean.c_str());
++#ifdef __SWITCH__
++    // No message boxes on the Switch: shown once the game has closed.
++    g_message_box_text += clean;
++#else
+     if (!headless() && getenv("TH16_NO_DIALOGS") == NULL)
+     {
+         Uint32 flags = (uType & 0xf0) == MB_ICONHAND           ? SDL_MESSAGEBOX_ERROR
+@@ -917,6 +943,7 @@ int MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType)
+                                                               : SDL_MESSAGEBOX_INFORMATION;
+         SDL_ShowSimpleMessageBox(flags, caption.c_str(), clean.c_str(), port_sdl_window());
+     }
++#endif
+     return (uType & 0xf) == MB_YESNO ? IDYES : IDOK;
+ }
+ 
+diff --git a/src/AnmLoader.cpp b/src/AnmLoader.cpp
+index 3893c27..681becb 100644
+--- a/src/AnmLoader.cpp
++++ b/src/AnmLoader.cpp
+@@ -96,6 +96,11 @@ AnmLoaded *AnmManager::do_preload_anm(i32 slot, const char *path)
+     if (anm->load(path) != 0)
+     {
+         delete anm;
++#ifdef TH16_PORT
++        // The slot would keep the deleted object, which the shutdown deletes
++        // again (a crash when th16.dat is missing).
++        loaded_anms[slot] = NULL;
++#endif
+         return NULL;
+     }
+     return anm;
+diff --git a/src/GameThread.cpp b/src/GameThread.cpp
+index 8c45e64..dc3981c 100644
+--- a/src/GameThread.cpp
++++ b/src/GameThread.cpp
+@@ -758,7 +758,11 @@ HARNESS_CALLED i32 GameThread::on_tick_body()
+             // original's frames (see start_std_vms_func for its one cost).
+             if (g_Globals.chapter < 0x2b)
+             {
++#ifdef TH16_PORT
++                g_SoundManager.seek_bgm(g_Globals.time_in_stage / 60.0);
++#else
+                 ((CStreamingSound *)g_SoundManager.bgm_stream)->seek(g_Globals.time_in_stage / 60.0);
++#endif
+             }
+             GAME_THREAD_FLAG_WORD(this) &= ~GAME_THREAD_MUSIC_RESTART;
+             music_restart_time = 0;
+diff --git a/src/GameWindow.cpp b/src/GameWindow.cpp
+index ad07587..982f86d 100644
+--- a/src/GameWindow.cpp
++++ b/src/GameWindow.cpp
+@@ -2,6 +2,9 @@
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifdef __SWITCH__
++#include <SDL.h>
++#endif
+ 
+ #include "AnmManager.h"
+ #include "CriticalSections.h"
+@@ -340,12 +343,23 @@ HARNESS_CALLED void GameWindow::present()
+ // FUNCTION: TH16 0x45ae70
+ HARNESS_CALLED i32 GameWindow::do_frame()
+ {
++#ifdef __SWITCH__
++    const Uint64 profile_start = SDL_GetPerformanceCounter();
++    static Uint64 tick_total = 0, draw_total = 0, tick_max = 0, draw_max = 0;
++    static unsigned prof_frames = 0;
++#endif
+     g_AnmManager->flush_sprites();
+     g_Supervisor.current_camera = &g_Supervisor.cameras[2];
+     g_Supervisor.swap_transform_matrices(&g_Supervisor.cameras[2]);
+     g_Supervisor.d3d_device->SetViewport(&g_Supervisor.current_camera->viewport);
+     g_Supervisor.current_camera_index = 2;
++#ifdef __SWITCH__
++    const Uint64 tick_start = SDL_GetPerformanceCounter();
++#endif
+     i32 result = g_UpdateFuncRegistry->run_all_on_tick();
++#ifdef __SWITCH__
++    const Uint64 tick_time = SDL_GetPerformanceCounter() - tick_start;
++#endif
+     if (result == 0)
+     {
+         g_Supervisor.thread.join_if_running();
+@@ -359,6 +373,9 @@ HARNESS_CALLED i32 GameWindow::do_frame()
+     frame_skip_counter++;
+     if (g_Supervisor.config.frame_skip < frame_skip_counter)
+     {
++#ifdef __SWITCH__
++        const Uint64 draw_start = SDL_GetPerformanceCounter();
++#endif
+         g_Supervisor.d3d_device->BeginScene();
+         g_AnmManager->reset_vertex_buffers();
+         g_Supervisor.fog_enabled = 0xff;
+@@ -368,6 +385,23 @@ HARNESS_CALLED i32 GameWindow::do_frame()
+         g_Supervisor.d3d_device->SetTexture(0, NULL);
+         g_Supervisor.d3d_device->EndScene();
+         frame_skip_counter = 0;
++#ifdef __SWITCH__
++        const Uint64 draw_time = SDL_GetPerformanceCounter() - draw_start;
++        tick_total += tick_time;
++        draw_total += draw_time;
++        if (tick_time > tick_max) tick_max = tick_time;
++        if (draw_time > draw_max) draw_max = draw_time;
++        if (++prof_frames == 300)
++        {
++            const double ms = 1000.0 / (double)SDL_GetPerformanceFrequency();
++            fprintf(stderr, "[th16-profile] tick %.2f ms avg/%.2f max; draw %.2f ms avg/%.2f max; pre-present %.2f ms last\n",
++                    tick_total * ms / prof_frames, tick_max * ms,
++                    draw_total * ms / prof_frames, draw_max * ms,
++                    (SDL_GetPerformanceCounter() - profile_start) * ms);
++            tick_total = draw_total = tick_max = draw_max = 0;
++            prof_frames = 0;
++        }
++#endif
+         update_window();
+     }
+     g_Supervisor.frame_time = get_runtime() - frame_start_time;
+diff --git a/src/SoundManager.cpp b/src/SoundManager.cpp
+index 42dc29e..0087537 100644
+--- a/src/SoundManager.cpp
++++ b/src/SoundManager.cpp
+@@ -461,6 +461,25 @@ HARNESS_CALLED i32 SoundManager::open_bgm(const char *path)
+     if (FAILED(manager->CreateStreaming((CStreamingSound **)&bgm_stream, "thbgm.dat", 0, GUID_NULL, 8, notify_size,
+                                         bgm_event, format)))
+     {
++#ifdef __SWITCH__
++        // The worker is already waiting even though no stream was created.
++        // Wake it, then reclaim both handles before any subsequent attempt.
++        if (bgm_thread != NULL)
++        {
++            PostThreadMessageA(bgm_thread_id, WM_QUIT, 0, 0);
++            while (WaitForSingleObject(bgm_thread, 0x100) != WAIT_OBJECT_0)
++            {
++                PostThreadMessageA(bgm_thread_id, WM_QUIT, 0, 0);
++            }
++            CloseHandle(bgm_thread);
++            bgm_thread = NULL;
++        }
++        if (bgm_event != NULL)
++        {
++            CloseHandle(bgm_event);
++            bgm_event = NULL;
++        }
++#endif
+         return -1;
+     }
+     return 0;
+@@ -1144,6 +1163,30 @@ i32 SoundManager::update_sound_thread()
+             }
+             goto pop;
+         }
++#ifdef TH16_PORT
++        // Without thbgm.dat there is no stream; these commands would crash.
++        case BGM_PAUSE:
++        case BGM_UNPAUSE:
++        case BGM_SWITCH_TRACK:
++            if (BGM_STREAM == NULL)
++            {
++                goto pop;
++            }
++            if (cmd->command == BGM_SWITCH_TRACK)
++            {
++                BGM_STREAM->switch_track(&g_SoundManager.bgm_format[g_SoundManager.find_bgm(cmd->name)]);
++                goto pop;
++            }
++            if (g_Supervisor.config.bgm_mode == 1)
++            {
++                if (BGM_STREAM->m_refilling)
++                {
++                    goto done;
++                }
++                cmd->command == BGM_PAUSE ? BGM_STREAM->Pause() : BGM_STREAM->Unpause();
++            }
++            goto pop;
++#else
+         case BGM_PAUSE:
+             if (g_Supervisor.config.bgm_mode == 1)
+             {
+@@ -1167,6 +1210,7 @@ i32 SoundManager::update_sound_thread()
+         case BGM_SWITCH_TRACK:
+             BGM_STREAM->switch_track(&g_SoundManager.bgm_format[g_SoundManager.find_bgm(cmd->name)]);
+             goto pop;
++#endif
+         default:
+             goto done;
+         }
+diff --git a/src/SoundManager.h b/src/SoundManager.h
+index be66cbf..3dbebb3 100644
+--- a/src/SoundManager.h
++++ b/src/SoundManager.h
+@@ -635,10 +635,22 @@ struct SoundManager
+     // menu reaches the stream through these instead.
+     __forceinline double bgm_play_time()
+     {
++#ifdef TH16_PORT
++        if (bgm_stream == NULL) // no thbgm.dat
++        {
++            return 0.0;
++        }
++#endif
+         return ((CStreamingSound *)bgm_stream)->get_play_time();
+     }
+     __forceinline void seek_bgm(double seconds)
+     {
++#ifdef TH16_PORT
++        if (bgm_stream == NULL)
++        {
++            return;
++        }
++#endif
+         ((CStreamingSound *)bgm_stream)->seek(seconds);
+     }
+     __forceinline const char *get_bgm_name()
+diff --git a/src/Supervisor.cpp b/src/Supervisor.cpp
+index e2db6ac..bc5b977 100644
+--- a/src/Supervisor.cpp
++++ b/src/Supervisor.cpp
+@@ -102,7 +102,12 @@ Supervisor g_Supervisor;
+ // The default joypad buttons (th16.cfg starts with a copy): shot on button
+ // 0, bomb 1, focus 2, pause 5, season release 3; -1 for the unused slots.
+ // GLOBAL: TH16 0x4a52e4
++#ifdef __SWITCH__
++// The Switch's pad buttons (port/src/input_sdl.cpp): pause is on + (4).
++i16 g_pad_mapping[10] = {0, 1, 2, 4, -1, -1, -1, -1, -1, 3};
++#else
+ i16 g_pad_mapping[10] = {0, 1, 2, 5, -1, -1, -1, -1, -1, 3};
++#endif
+ 
+ // Adds the buttons and directions held on the first game controller (winmm
+ // or DirectInput) to input. The Acquire retries are written like
+diff --git a/src/WinMain.cpp b/src/WinMain.cpp
+index 3ee618a..48e5307 100644
+--- a/src/WinMain.cpp
++++ b/src/WinMain.cpp
+@@ -550,6 +550,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev_instance, LPSTR command_li
+     {
+         goto shutdown;
+     }
++#ifdef __SWITCH__
++    // The launcher dialog is unavailable on Switch; the original 1280x960
++    // default costs four times the pixels of the game's native 640x480.
++    // Keep the fullscreen SDL output; Present scales the smaller back buffer.
++    g_Supervisor.config.window_size = WINDOW_SIZE_WINDOWED_640;
++    // Present already has a 60 Hz limiter on this port. The Windows adaptive
++    // post-present sleep adds a second limiter and can oversleep when a
++    // heavy pattern starts. Use the normal frame path instead.
++    g_Supervisor.config.frame_pacing = 0;
++#endif
+     g_window_flags ^= (g_Supervisor.config.window_size << WINDOW_SIZE_SHIFT ^ g_window_flags) & WINDOW_SIZE_MASK;
+     g_Supervisor.compute_exe_checksum();
+ create_d3d:
